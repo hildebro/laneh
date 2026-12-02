@@ -1,3 +1,16 @@
+# [4.6.0](https://github.com/hildebro/laneh/compare/v4.5.0...v4.6.0) (2026-12-02)
+
+### Bug Fixes
+
+* run pipeline in parallel ([e8f7b68](https://github.com/hildebro/laneh/commit/e8f7b687d42afa2a99c21053ee3a4757e431f750))
+* tests too slow for pipeline ([2e4cd70](https://github.com/hildebro/laneh/commit/2e4cd70be7fa86c543f6d9b13630aa2892bced48))
+
+### Features
+
+* improved item-add ([b2fc36a](https://github.com/hildebro/laneh/commit/b2fc36a2fd8bd6be51c87fe86445cc288985047e))
+* item settings redesign ([a767380](https://github.com/hildebro/laneh/commit/a7673802eaf53d80962a918c58460a586f196275))
+* item variants ([3c450fe](https://github.com/hildebro/laneh/commit/3c450fe59d0964da211e74f0e1170c241d95e898))
+
 # [4.5.0](https://github.com/hildebro/laneh/compare/v4.4.0...v4.5.0) (2026-10-23)
 
 
