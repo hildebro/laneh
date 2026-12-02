@@ -141,6 +141,50 @@ describe('similar items', () => {
   });
 });
 
+describe('resolving a single item', () => {
+  const resolveItem = (token: string, name: string, checkSimilar?: boolean) =>
+    call<Record<string, unknown>>('/shopping/resolveItem', { method: 'POST', token, body: { name, locale: 'de', checkSimilar } });
+
+  async function setUpItems(names: string[]) {
+    const token = await initiate();
+    const food = await addCategory(token, 'Food');
+    await addItems(token, names.map((name) => ({ name, amount: '', categoryId: food.id })));
+
+    return token;
+  }
+
+  it('takes over the spelling of existing items', async () => {
+    const token = await setUpItems(['Milch']);
+
+    expect(await resolveItem(token, ' milch ')).toEqual({ status: 'known', name: 'Milch' });
+  });
+
+  it('suggests similar items for typos', async () => {
+    const token = await setUpItems(['Joghurt']);
+
+    expect(await resolveItem(token, 'Jogurt'))
+      .toEqual({ status: 'similar', name: 'Jogurt', suggestion: 'Joghurt', keepAllowed: true });
+  });
+
+  it('treats confirmed names as unknown', async () => {
+    const token = await setUpItems(['Joghurt']);
+
+    expect(await resolveItem(token, 'Jogurt', false)).toEqual({ status: 'unknown', name: 'Jogurt' });
+    expect(await resolveItem(token, 'Brot')).toEqual({ status: 'unknown', name: 'Brot' });
+  });
+
+  it('does not allow keeping a synonym of another item', async () => {
+    const token = await initiate();
+    const food = await addCategory(token, 'Food');
+    await request('/shopping/item', {
+      method: 'POST', token, body: { id: null, name: 'Karotte', categoryId: food.id, synonyms: ['Möhre'] }
+    });
+
+    expect(await resolveItem(token, 'Möhre'))
+      .toEqual({ status: 'similar', name: 'Möhre', suggestion: 'Karotte', keepAllowed: false });
+  });
+});
+
 describe('item settings', () => {
   type ItemWithSynonyms = Item & { synonyms: string[] };
 
@@ -528,6 +572,32 @@ describe('variants', () => {
     expect(picked.committed).toBe(true);
     const active = (await call<Item[]>('/shopping/items', { token })).filter((other) => other.active);
     expect(active.map((other) => other.id).sort()).toEqual([item('Bio bag').id, item('Soap').id].sort());
+  });
+
+  it('resolves base items that are not selectable to their variants', async () => {
+    const { token } = await setUpVariants(false);
+    const resolveItem = (name: string) =>
+      call<{ status: string, selectable?: boolean, variants?: { name: string }[] }>('/shopping/resolveItem', {
+        method: 'POST', token, body: { name, locale: 'en' }
+      });
+
+    const base = await resolveItem('trash bag');
+    expect(base.status).toBe('variant');
+    expect(base.selectable).toBe(false);
+    expect(base.variants?.map((variant) => variant.name)).toEqual(['Bio bag', 'Plastic bag']);
+    expect((await resolveItem('Bio bag')).status).toBe('known');
+  });
+
+  it('offers selectable base items next to their variants', async () => {
+    const { token } = await setUpVariants(true);
+
+    const base = await call<{ status: string, selectable: boolean, variants: { name: string }[] }>(
+      '/shopping/resolveItem', { method: 'POST', token, body: { name: 'Trash bag', locale: 'en' } }
+    );
+
+    expect(base.status).toBe('variant');
+    expect(base.selectable).toBe(true);
+    expect(base.variants.map((variant) => variant.name)).toEqual(['Bio bag', 'Plastic bag']);
   });
 
   it('adds selectable base items directly', async () => {

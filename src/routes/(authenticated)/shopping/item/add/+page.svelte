@@ -1,69 +1,120 @@
 <script lang="ts">
-  import { CircleAlert, CirclePlus, Trash } from '@lucide/svelte';
-  import { tick } from 'svelte';
+  import { ArrowRight, Pencil, Trash } from '@lucide/svelte';
+  import { onMount, tick } from 'svelte';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
-  import { getApiClient } from '$lib/apiClient';
   import ApiForm from '$lib/components/ApiForm.svelte';
   import * as m from '$lib/paraglide/messages.js';
-  import { getLocale } from '$lib/paraglide/runtime.js';
   import { addToast } from '$lib/stores/toast';
-  import { handleApiLoad } from '$lib/utils/apiHelper';
-  import { setStagedShoppingItems } from '$lib/utils/shoppingItemStaging';
+  import {
+    type DraftInput,
+    type DraftItem,
+    getDraft,
+    handleSavedDraft,
+    openResolvePage,
+    postDraft,
+    resolveItemName,
+    setDraft,
+    toPendingItem
+  } from '$lib/utils/shoppingItemDraft';
   import { maxVisibleSuggestions } from '$lib/utils/suggestionHelper';
 
   let { data } = $props();
 
-  let correctionRequired = $state(true);
-  let correcting = $state(false);
+  // The user can't change while the page is open.
+  // svelte-ignore state_referenced_locally
+  const userId = data.logged_in_user.id;
+  const initialDraft = getDraft(userId);
 
-  type RowItem = {
-    amount: string,
-    name: string,
-    preventCorrection: boolean,
-    overwrittenName?: string
-  };
+  let items: DraftItem[] = $state(initialDraft.items);
+  let input: DraftInput = $state(initialDraft.input);
 
-  let items: RowItem[] = $state(
-    [{
-      amount: '',
-      name: '',
-      preventCorrection: false,
-      overwrittenName: undefined
-    }]
-  );
+  // While the typed name is checked on the server.
+  let resolving = $state(false);
 
-  let amountRefs: HTMLInputElement[] = [];
-  let nameRefs: HTMLInputElement[] = [];
+  let amountRef: HTMLInputElement;
+  let nameRef: HTMLInputElement;
+  let saveButton: HTMLButtonElement;
 
-  async function addEmptyRow() {
-    items.push({ amount: '', name: '', preventCorrection: false });
+  const isInputEmpty = () => input.amount.trim().length === 0 && input.name.trim().length === 0;
 
-    // Wait for DOM update
-    await tick();
-
-    // Focus the 'amount' field of the newly created last item
-    const lastIndex = items.length - 1;
-    amountRefs[lastIndex]?.focus();
+  // Written right away instead of in an effect, so the draft is up to date before a resolve page is opened.
+  function persist() {
+    setDraft(userId, { items: $state.snapshot(items), input: $state.snapshot(input), pending: null });
   }
 
-  function addSuggestion(name: string) {
-    for (const index in items) {
-      if (items[index].name.trim().length === 0 && items[index].amount.trim().length === 0) {
-        items[index].name = name;
+  async function focusAmount() {
+    await tick();
+    amountRef?.focus();
+  }
 
-        // Ensure we still have an empty line at the end after insertion.
-        if (items[items.length - 1].name.trim().length > 0) {
-          items.push({ amount: '', name: '', preventCorrection: false });
+  /**
+   * Moves the input into the list. If the item needs a decision first, its resolve page is opened instead. Returns true,
+   * if the page stays open, i.e. the input was added or there was nothing to add.
+   */
+  async function addInput(saveAfterResolve: boolean): Promise<boolean> {
+    const item: DraftItem = { amount: input.amount.trim(), name: input.name.trim(), categoryId: input.categoryId };
+
+    if (item.name.length === 0) {
+      // An amount without a name can't be added.
+      if (item.amount.length > 0) {
+        nameRef?.focus();
+
+        return false;
+      }
+
+      return true;
+    }
+
+    // An edited item was already checked when it was added. As long as its name isn't changed, it keeps its category or
+    // picked variant.
+    if (!input.resolved) {
+      resolving = true;
+      try {
+        const resolution = await resolveItemName(item.name);
+        const pendingItem = toPendingItem(item, resolution);
+        if (pendingItem) {
+          persist();
+          await openResolvePage(userId, pendingItem, saveAfterResolve, false);
+
+          return false;
         }
 
-        return;
+        // Takes over the spelling of the existing item.
+        item.name = resolution.name;
+      } catch (error) {
+        console.error(error);
+        addToast({ message: m.form_error_generic(), type: 'error' });
+
+        return false;
+      } finally {
+        resolving = false;
       }
     }
 
-    // Push the suggestion and a new empty line, if no empty line was present to fill.
-    items.push({ amount: '', name, preventCorrection: false });
-    items.push({ amount: '', name: '', preventCorrection: false });
+    items.push({ amount: item.amount, name: item.name, categoryId: item.categoryId ?? null });
+    input = { amount: '', name: '' };
+    persist();
+    await focusAmount();
+
+    return true;
+  }
+
+  function editItem(index: number) {
+    const [item] = items.splice(index, 1);
+    input = { ...item, resolved: true };
+    persist();
+    nameRef?.focus();
+  }
+
+  function deleteItem(index: number) {
+    items.splice(index, 1);
+    persist();
+  }
+
+  function addSuggestion(name: string) {
+    items.push({ amount: '', name, categoryId: null });
+    persist();
   }
 
   // Show the first few suggestions that aren't in the list yet, so picked ones get replaced by the next in line.
@@ -73,219 +124,132 @@
       .slice(0, maxVisibleSuggestions)
   );
 
-  function deleteItem(index: number) {
-    if (items.length > 1) {
-      items.splice(index, 1);
-    } else {
-      // If we only have a single line, we clear it instead of removing it. It's not a great UX to
-      // have no input fields at all.
-      items[index].amount = '';
-      items[index].name = '';
-      items[index].preventCorrection = false;
-      items[index].overwrittenName = undefined;
+  function handleAmountKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      nameRef?.focus();
     }
   }
 
-  async function handleKeyDown(e: KeyboardEvent, index: number, field: 'amount' | 'name') {
-    const isEnter = e.key === 'Enter';
-    const isTabForward = e.key === 'Tab' && !e.shiftKey;
-
-    if (!isEnter && !isTabForward) {
-      // Any kind of manual change to the input fields should force corrections again.
-      correctionRequired = true;
-      items[index].preventCorrection = false;
-      items[index].overwrittenName = undefined;
-
-      return;
-    }
-
-    e.preventDefault();
-
-    if (field === 'amount') {
-      // Jump to Name in same row
-      nameRefs[index]?.focus();
-    } else {
-      // Jump to next row or create a new one
-      const isLastItem = index === items.length - 1;
-
-      if (isLastItem) {
-        await addEmptyRow();
-      } else {
-        amountRefs[index + 1]?.focus();
+  async function handleNameKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!resolving) {
+        await addInput(false);
       }
     }
   }
 
-  async function applyCorrections(e: MouseEvent) {
-    if (!correctionRequired) {
-      // With this return, the corrections will be skipped and the normal submit action will come next.
+  function handleNameInput() {
+    // A changed name may be an existing item, or need a different category or variant.
+    input.categoryId = null;
+    input.resolved = false;
+    persist();
+  }
+
+  async function save() {
+    // The button is gone from currentTarget after awaiting, so the form is taken from the bound button.
+    const form = saveButton.form;
+
+    // A filled input is added first, so nothing typed is lost. If it needs a decision, the resolve page saves afterwards.
+    if (!isInputEmpty() && !(await addInput(true))) {
       return;
     }
 
-    // Looking up similar items takes a request, so the submit is triggered manually afterwards, if nothing changed.
-    e.preventDefault();
-    const form = (e.currentTarget as HTMLButtonElement).form;
-
-    correcting = true;
-    let anyItemCorrected = false;
-    try {
-      anyItemCorrected = await handleCorrections();
-    } catch (error) {
-      // Corrections are only a convenience, so a failed lookup shouldn't keep the items from being added.
-      console.error(error);
-    } finally {
-      correcting = false;
-    }
-
-    // The next submit won't execute corrections again, so reverted corrections stick.
-    correctionRequired = false;
-
-    if (anyItemCorrected) {
-      // Let the user know about executed corrections.
-      addToast({ message: m.shopping_add_items_corrected(), duration: 6000 });
-    } else {
-      form?.requestSubmit();
-    }
+    form?.requestSubmit();
   }
 
   async function submitAction() {
-    const client = getApiClient();
-    return client.api.shopping.items.$post({
-      json: items
-    });
+    return postDraft(userId);
   }
 
   async function onSuccess(response: Response) {
-    const result = await response.json();
-    if (result.committed) {
-      await goto(resolve('/shopping'));
+    await handleSavedDraft(userId, await response.json(), false);
+  }
+
+  onMount(async () => {
+    if (data.saveOnLoad) {
+      // Removes the parameter, so reloading doesn't save again.
+      await goto(resolve('/shopping/item/add'), { replaceState: true, noScroll: true, keepFocus: true });
+      saveButton.form?.requestSubmit();
     } else {
-      // Unknown items need a category first. Until then, the list is kept on the device.
-      setStagedShoppingItems(data.logged_in_user.id, result.items);
-      await goto(resolve('/shopping/item/categorize'));
+      amountRef?.focus();
     }
-  }
-
-  /**
-   * Replaces names that most likely refer to an existing item (typos, plurals) with that item's name. Returns true, if
-   * any item has been corrected.
-   */
-  async function handleCorrections(): Promise<boolean> {
-    const itemsToCorrect = items.filter(item => !item.preventCorrection && item.name.trim().length > 0);
-    if (itemsToCorrect.length === 0) {
-      return false;
-    }
-
-    const client = getApiClient();
-    const similarItems = await handleApiLoad(client.api.shopping.similarItems.$post({
-      json: { names: itemsToCorrect.map(item => item.name), locale: getLocale() }
-    }));
-
-    let anyItemCorrected = false;
-    for (const item of itemsToCorrect) {
-      const similarItem = similarItems[item.name.trim()];
-      if (similarItem) {
-        item.overwrittenName = item.name;
-        item.name = similarItem.name;
-        anyItemCorrected = true;
-      }
-    }
-
-    return anyItemCorrected;
-  }
-
-  function handleRestore(index: number) {
-    if (items[index].overwrittenName) {
-      items[index].name = items[index].overwrittenName;
-      items[index].overwrittenName = undefined;
-      // After a correction is reverted, we don't want that field to be corrected again (unless that
-      // field is modified later).
-      items[index].preventCorrection = true;
-    }
-  }
-
-  let correctionDialog: HTMLDialogElement;
-  let correctionItemIndex: number | undefined = $state();
+  });
 </script>
-
-<dialog bind:this={correctionDialog}>
-  <p>
-    { m.shopping_add_items_original_value({ value: items[correctionItemIndex!]?.overwrittenName ?? '' }) }
-  </p>
-  <form method="dialog">
-    <button onclick={() => handleRestore(correctionItemIndex!)}>
-      { m.shopping_add_items_original_value_revert() }
-    </button>
-    <button>{m.generic_close()}</button>
-  </form>
-</dialog>
 
 <article>
   <div class="header">
     <h4>{m.shopping_add_items()}</h4>
   </div>
-  <ApiForm {submitAction} submitButtonHidden {onSuccess}>
-    <table class="items-table">
-      <thead>
-      <tr>
-        <th class="col-amount">{ m.generic_amount() }</th>
-        <th>{ m.generic_name() }</th>
-        <th></th>
-      </tr>
-      </thead>
-      <tbody>
-      {#each items as item, index (index)}
-        <tr>
-          <td>
-            <input
-              name="amounts"
-              bind:this={amountRefs[index]}
-              type="text"
-              bind:value={item.amount}
-              onkeydown={(e) => handleKeyDown(e, index, 'amount')}
-            />
-          </td>
-          <td>
-            <input
-              name="names"
-              bind:this={nameRefs[index]}
-              type="text"
-              bind:value={item.name}
-              onkeydown={(e) => handleKeyDown(e, index, 'name')}
-            />
-          </td>
-          <td class="actions-cell">
-            {#if !!item.overwrittenName}
-              <button
-                type="button"
-                class:warning={!!item.overwrittenName}
-                onclick={() => {
-                  correctionItemIndex = index;
-                  correctionDialog.showModal();
-                }}
-              >
-                <CircleAlert />
-              </button>
-            {/if}
+  <ApiForm {submitAction} submitButtonHidden {onSuccess} warnOnUnsavedChanges={false} invalidateOnSuccess={false}>
+    {#if items.length > 0}
+      <ul class="item-list">
+        {#each items as item, index (index)}
+          <li>
+            <span class="item-amount">{item.amount}</span>
+            <span class="item-name">{item.name}</span>
             <button
               type="button"
-              tabindex="-1"
+              class="tertiary"
+              title={m.generic_edit()}
+              aria-label={m.generic_edit()}
+              disabled={!isInputEmpty() || resolving}
+              onclick={() => editItem(index)}
+            >
+              <Pencil />
+            </button>
+            <button
+              type="button"
+              class="tertiary"
+              title={m.generic_delete()}
+              aria-label={m.generic_delete()}
               onclick={() => deleteItem(index)}
             >
               <Trash />
             </button>
-          </td>
-        </tr>
-      {/each}
-      <tr>
-        <td>
-          <button type="button" onclick={addEmptyRow}>
-            <CirclePlus />
-          </button>
-        </td>
-      </tr>
-      </tbody>
-    </table>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+
+    <div class="input-row">
+      <div class="input-field input-amount">
+        <label for="amount">{m.generic_amount()}</label>
+        <input
+          class="input"
+          id="amount"
+          name="amount"
+          type="text"
+          bind:this={amountRef}
+          bind:value={input.amount}
+          oninput={persist}
+          onkeydown={handleAmountKeyDown}
+        />
+      </div>
+      <div class="input-field input-name">
+        <label for="name">{m.generic_name()}</label>
+        <input
+          class="input"
+          id="name"
+          name="name"
+          type="text"
+          bind:this={nameRef}
+          bind:value={input.name}
+          oninput={handleNameInput}
+          onkeydown={handleNameKeyDown}
+        />
+      </div>
+      <button
+        type="button"
+        title={m.shopping_add_items_add_to_list()}
+        aria-label={m.shopping_add_items_add_to_list()}
+        disabled={resolving}
+        onclick={() => addInput(false)}
+      >
+        <ArrowRight />
+      </button>
+    </div>
 
     {#if visibleSuggestions.length > 0}
       {m.shopping_add_items_suggestions()}
@@ -298,32 +262,61 @@
       </div>
     {/if}
     {#snippet additionalButtons()}
-      <button type="submit" onclick={applyCorrections} disabled={correcting}>{ m.generic_save() }</button>
+      <button type="button" bind:this={saveButton} onclick={save} disabled={resolving}>{ m.generic_save() }</button>
     {/snippet}
   </ApiForm>
 </article>
 
 <style>
-    dialog {
-        white-space: pre-line;
-    }
-
     .header {
         display: flex;
         justify-content: space-between;
     }
 
-    .items-table {
-        margin-bottom: 1rem;
-        margin-top: 1rem;
+    .item-list {
+        list-style: none;
+        padding: 0;
+        margin: 1rem 0 0.5rem;
     }
 
-    .col-amount {
-        width: 5rem;
-    }
-
-    .actions-cell {
+    .item-list li {
         display: flex;
+        align-items: center;
+        gap: 0.5rem;
+    }
+
+    .item-amount {
+        width: 5rem;
+        flex-shrink: 0;
+        overflow-wrap: anywhere;
+    }
+
+    .item-name {
+        flex-grow: 1;
+        overflow-wrap: anywhere;
+    }
+
+    .input-row {
+        display: flex;
+        align-items: flex-end;
+        gap: 0.5rem;
+        margin-top: 1rem;
+        margin-bottom: 1rem;
+    }
+
+    .input-field {
+        display: flex;
+        flex-direction: column;
+    }
+
+    .input-amount {
+        width: 5rem;
+        flex-shrink: 0;
+    }
+
+    .input-name {
+        flex-grow: 1;
+        min-width: 0;
     }
 
     .suggestion-box {

@@ -23,6 +23,7 @@ import {
   findShoppingItem,
   findShoppingItemById,
   findShoppingItemMergeCandidates,
+  findShoppingItemVariants,
   findShoppingItemWithSynonym,
   findShoppingItemWithVariants,
   findSimilarShoppingItems,
@@ -85,6 +86,24 @@ const similarItemsSchema = z.object({
   names: z.array(z.string().trim().nonempty()),
   locale: z.enum(locales)
 });
+
+const resolveItemSchema = z.object({
+  name: z.string().trim().nonempty(),
+  locale: z.enum(locales),
+  // Off for names the user already confirmed, e.g. an accepted correction.
+  checkSimilar: z.boolean().default(true)
+});
+
+// What has to happen before a single item can be put on the list.
+export type ShoppingItemResolution =
+  // An existing item that can be added as it is.
+  | { status: 'known', name: string }
+  // Most likely a typo of an existing item. Keeping the name isn't allowed, if it's the synonym of another item.
+  | { status: 'similar', name: string, suggestion: string, keepAllowed: boolean }
+  // A new item, which needs a category.
+  | { status: 'unknown', name: string }
+  // A base item, whose variant should be picked. Selectable base items can also be picked themselves.
+  | { status: 'variant', name: string, selectable: boolean, variants: { id: string, name: string }[] };
 
 // Empty entries are dropped and duplicates (ignoring case) only kept once.
 const synonymsSchema = z.array(z.string().trim())
@@ -266,6 +285,33 @@ const shoppingRouter = new Hono<AppEnv>()
     const { names, locale } = c.req.valid('json');
 
     return c.json(await findSimilarShoppingItems(names, locale));
+  })
+  .post('/resolveItem', zValidator('json', resolveItemSchema), async (c) => {
+    const { name, locale, checkSimilar } = c.req.valid('json');
+
+    let result: ShoppingItemResolution = { status: 'unknown', name };
+
+    const item = await findShoppingItem(name);
+    if (item) {
+      // A base item without any variants can be added itself, even if it isn't selectable.
+      const variants = await findShoppingItemVariants(item.id);
+      result = variants.length > 0
+        ? {
+          status: 'variant',
+          name: item.name,
+          selectable: item.selectable,
+          variants: variants.map(({ id, name }) => ({ id, name }))
+        }
+        : { status: 'known', name: item.name };
+    } else if (checkSimilar) {
+      const similarItem = (await findSimilarShoppingItems([name], locale))[name];
+      if (similarItem) {
+        const keepAllowed = !(await findShoppingItemWithSynonym(name));
+        result = { status: 'similar', name, suggestion: similarItem.name, keepAllowed };
+      }
+    }
+
+    return c.json(result);
   })
   .get('/itemSuggestions', async (c) => {
     return c.json(await getItemAddSuggestions());
