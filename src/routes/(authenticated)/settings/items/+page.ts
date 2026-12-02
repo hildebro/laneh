@@ -1,11 +1,13 @@
 import type { PageLoad } from './$types';
 import { getApiClient } from '$lib/apiClient';
+import * as m from '$lib/paraglide/messages.js';
 import { handleApiLoad } from '$lib/utils/apiHelper';
 
 export const load: PageLoad = async ({ fetch }) => {
   const client = getApiClient(fetch);
 
   return {
-    categories: await handleApiLoad(client.api.shopping.categoriesWithItems.$get())
+    categories: await handleApiLoad(client.api.shopping.categoriesWithItems.$get()),
+    help_text: m.settings_items_help()
   };
 };

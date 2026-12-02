@@ -45,9 +45,13 @@ import * as m from '$lib/paraglide/messages.js';
 import { locales } from '$lib/paraglide/runtime.js';
 import { z } from '$lib/zod';
 
-const setCategorySchema = z.object({
-  categoryId: z.string().nonempty(),
-  itemIds: z.array(z.string()).nonempty()
+// Fields that are left out stay as they are, so several items can be edited at once without overwriting what differs.
+const updateItemsSchema = z.object({
+  itemIds: z.array(z.string().nonempty()).nonempty(),
+  // Moves the items, together with their base items and variants. Ignored for items that become variants.
+  categoryId: z.string().nonempty().optional(),
+  // Makes the items variants of another item. With null, they become regular items again.
+  parentId: z.string().nonempty().nullable().optional()
 });
 
 const itemActionSchema = z.object({
@@ -113,19 +117,14 @@ const synonymsSchema = z.array(z.string().trim())
 const itemSchema = z.object({
   id: z.union([z.string().nonempty(), z.null()]),
   name: z.string().trim().nonempty(),
-  // Only needed for new regular items. Existing ones are moved in the bulk edit settings, variants use the category of
-  // their base item.
+  // Needed for new regular items. Existing ones are moved with their variants, variants use the category of their base
+  // item.
   categoryId: z.string().nullish(),
   synonyms: synonymsSchema,
   // Makes the item a variant of another item.
   parentId: z.string().nonempty().nullish().transform((parentId) => parentId ?? null),
   // Whether a base item can be put on the list itself, or one of its variants has to be picked.
   selectable: z.boolean().default(true)
-});
-
-const setParentSchema = z.object({
-  parentId: z.string().nonempty().nullable(),
-  itemIds: z.array(z.string().nonempty()).nonempty()
 });
 
 // Same as the unaccent(lower()) comparison in the database, e.g. "Möhre" and "mohre" are the same.
@@ -316,13 +315,6 @@ const shoppingRouter = new Hono<AppEnv>()
   .get('/itemSuggestions', async (c) => {
     return c.json(await getItemAddSuggestions());
   })
-  .post('/setItemCategory', zValidator('json', setCategorySchema), async (c) => {
-    const setCategory = c.req.valid('json');
-
-    await assignCategoryToShoppingItems(setCategory.itemIds, setCategory.categoryId);
-
-    return c.json({ success: true });
-  })
   .get('/item/:id', async (c) => {
     const item = await findShoppingItemWithVariants(c.req.param('id'));
     if (!item) {
@@ -351,7 +343,15 @@ const shoppingRouter = new Hono<AppEnv>()
         return c.json({ success: false, error: formError('selectable', 'settings_items_selectable_active') }, 400);
       }
 
+      if (!parentId && categoryId && !(await findShoppingCategory(categoryId))) {
+        return c.json({ error: m.error_category_not_found() }, 404);
+      }
+
       await updateShoppingItem(id, { name, synonyms, parentId, selectable });
+      // Variants are moved along with their base item instead.
+      if (!parentId && categoryId) {
+        await assignCategoryToShoppingItems([id], categoryId);
+      }
     } else {
       // Variants always go into the category of their base item.
       const itemCategoryId = parentId ? (await findShoppingItemById(parentId))!.categoryId : categoryId;
@@ -408,20 +408,31 @@ const shoppingRouter = new Hono<AppEnv>()
 
     return c.json({ success: true });
   })
-  .post('/setItemParent', zValidator('json', setParentSchema), async (c) => {
-    const { parentId, itemIds } = c.req.valid('json');
+  .post('/updateItems', zValidator('json', updateItemsSchema), async (c) => {
+    const { itemIds, categoryId, parentId } = c.req.valid('json');
+    // Foreign keys ignore row level security, so items of other households have to be ruled out here.
     for (const itemId of itemIds) {
       if (!(await findShoppingItemById(itemId))) {
         return c.json({ error: m.error_item_not_found() }, 404);
       }
     }
-
-    const error = await validateItemParent(itemIds, parentId, 'form');
-    if (error) {
-      return c.json({ success: false, error }, 400);
+    if (categoryId && !(await findShoppingCategory(categoryId))) {
+      return c.json({ error: m.error_category_not_found() }, 404);
     }
 
-    await assignParentToShoppingItems(itemIds, parentId);
+    if (parentId !== undefined) {
+      const error = await validateItemParent(itemIds, parentId, 'parentId');
+      if (error) {
+        return c.json({ success: false, error }, 400);
+      }
+
+      await assignParentToShoppingItems(itemIds, parentId);
+    }
+
+    // Done after the parent, so items that became regular move on their own instead of with their former base item.
+    if (categoryId && !parentId) {
+      await assignCategoryToShoppingItems(itemIds, categoryId);
+    }
 
     return c.json({ success: true });
   })

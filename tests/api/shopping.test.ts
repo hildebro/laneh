@@ -526,8 +526,10 @@ describe('variants', () => {
     selectable?: boolean;
   };
   const saveItem = (token: string, body: SaveBody) => request('/shopping/item', { method: 'POST', token, body });
+  const updateItems = (token: string, body: { itemIds: string[]; categoryId?: string; parentId?: string | null }) =>
+    request('/shopping/updateItems', { method: 'POST', token, body });
   const setParent = (token: string, itemIds: string[], parentId: string | null) =>
-    request('/shopping/setItemParent', { method: 'POST', token, body: { itemIds, parentId } });
+    updateItems(token, { itemIds, parentId });
 
   // A base item with variants, e.g. trash bags, and an unrelated item.
   async function setUpVariants(selectable: boolean) {
@@ -758,11 +760,7 @@ describe('variants', () => {
     expect(await categoryOf('Toilet paper')).toBe(household.id);
 
     await setParent(token, [toiletPaper.id], null);
-    await call('/shopping/setItemCategory', {
-      method: 'POST',
-      token,
-      body: { itemIds: [toiletPaper.id], categoryId: bathroom.id }
-    });
+    await updateItems(token, { itemIds: [toiletPaper.id], categoryId: bathroom.id });
     await setParent(token, [toiletPaper.id], item('Soap').id);
     expect(await categoryOf('Toilet paper')).toBe(household.id);
 
@@ -774,8 +772,7 @@ describe('variants', () => {
   it('moves base items and their variants together', async () => {
     const { token, household, item } = await setUpVariants(true);
     const garden = await addCategory(token, 'Garden');
-    const moveTo = (itemId: string, categoryId: string) =>
-      call('/shopping/setItemCategory', { method: 'POST', token, body: { itemIds: [itemId], categoryId } });
+    const moveTo = (itemId: string, categoryId: string) => updateItems(token, { itemIds: [itemId], categoryId });
     const categories = async () => Object.fromEntries((await call<VariantItem[]>('/shopping/items', { token }))
       .map((other) => [other.name, other.categoryId]));
 
@@ -790,6 +787,63 @@ describe('variants', () => {
     expect(await categories()).toEqual({
       'Trash bag': household.id, 'Plastic bag': household.id, 'Bio bag': household.id, 'Soap': household.id
     });
+  });
+
+  it('moves an existing item via its settings, together with its variants', async () => {
+    const { token, household, item } = await setUpVariants(true);
+    const garden = await addCategory(token, 'Garden');
+    const categories = async () => Object.fromEntries((await call<VariantItem[]>('/shopping/items', { token }))
+      .map((other) => [other.name, other.categoryId]));
+
+    expect((await saveItem(token, {
+      id: item('Trash bag').id, name: 'Trash bag', categoryId: garden.id, synonyms: [], selectable: true
+    })).status).toBe(200);
+    expect(await categories()).toEqual({
+      'Trash bag': garden.id, 'Plastic bag': garden.id, 'Bio bag': garden.id, 'Soap': household.id
+    });
+
+    // A variant stays with its base item, whatever category is sent.
+    await saveItem(token, {
+      id: item('Bio bag').id, name: 'Bio bag', categoryId: household.id, synonyms: [], parentId: item('Trash bag').id
+    });
+    expect((await categories())['Bio bag']).toBe(garden.id);
+  });
+
+  it('only changes the fields that are sent when updating several items', async () => {
+    const { token, household, item } = await setUpVariants(true);
+    const garden = await addCategory(token, 'Garden');
+    const items = async () => Object.fromEntries((await call<VariantItem[]>('/shopping/items', { token }))
+      .map((other) => [other.name, [other.categoryId, other.parentId]]));
+
+    // Only the category: the variants stay variants.
+    expect((await updateItems(token, { itemIds: [item('Plastic bag').id, item('Soap').id], categoryId: garden.id }))
+      .status).toBe(200);
+    expect(await items()).toEqual({
+      'Trash bag': [garden.id, null],
+      'Plastic bag': [garden.id, item('Trash bag').id],
+      'Bio bag': [garden.id, item('Trash bag').id],
+      'Soap': [garden.id, null]
+    });
+
+    // Turned into regular items and moved at once: they leave without their former base item.
+    expect((await updateItems(token, {
+      itemIds: [item('Plastic bag').id, item('Bio bag').id], parentId: null, categoryId: household.id
+    })).status).toBe(200);
+    expect(await items()).toEqual({
+      'Trash bag': [garden.id, null],
+      'Plastic bag': [household.id, null],
+      'Bio bag': [household.id, null],
+      'Soap': [garden.id, null]
+    });
+  });
+
+  it('rejects unknown categories and items of other households when updating items', async () => {
+    const { token, item } = await setUpVariants(true);
+    const dave = await addHousehold(token, 'Other', 'dave');
+    const daveCategory = await addCategory(dave.token, 'Household');
+
+    expect((await updateItems(token, { itemIds: [item('Soap').id], categoryId: daveCategory.id })).status).toBe(404);
+    expect((await updateItems(dave.token, { itemIds: [item('Soap').id], parentId: null })).status).toBe(404);
   });
 
   it('applies the category of a merge to the whole group', async () => {
