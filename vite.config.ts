@@ -66,6 +66,7 @@ export default defineConfig({
   test: {
     include: ['tests/**/*.test.ts'],
     environment: 'node',
+    setupFiles: ['tests/setup.ts'],
     // All test files share one real Postgres database, so they can't run in parallel. PGlite runs in memory per file.
     fileParallelism: !process.env.TEST_DATABASE_URL
   },
