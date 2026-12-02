@@ -2,6 +2,7 @@
 
 import { type InferSelectModel, relations, sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   boolean,
   check,
   date,
@@ -140,9 +141,17 @@ export const shoppingItem = pgTable('shopping_item', {
   active: boolean().notNull(),
   // Other names of the item, e.g. "Möhre" for "Karotte". Entered names are corrected to the item, see
   // findSimilarShoppingItems().
-  synonyms: text().array().notNull().default(sql`'{}'::text[]`)
+  synonyms: text().array().notNull().default(sql`'{}'::text[]`),
+  // Variants of a base item point to it, e.g. "Red bell peppers" to "Bell peppers". Only one level deep: a variant has
+  // no variants of its own. Variants are always in the category of their base item. Deleting the base item turns its
+  // variants into regular items.
+  parentId: text().references((): AnyPgColumn => shoppingItem.id, { onDelete: 'set null' }),
+  // Only relevant for base items with variants: false means the base item itself can't be put on the shopping list,
+  // one of its variants has to be picked instead.
+  selectable: boolean().notNull().default(true)
 }, (table) => [
   unique().on(table.name, table.householdId),
+  check('shopping_item_not_own_parent', sql`${table.parentId} <> ${table.id}`),
   pgPolicy('isolate_households', {
     for: 'all',
     using: sql`household_id = current_setting('app.current_household_id', true)`
@@ -163,6 +172,12 @@ export const shoppingItemRelations = relations(shoppingItem, ({ one, many }) => 
     fields: [shoppingItem.id],
     references: [stagedShoppingPurchaseItem.itemId]
   }),
+  parent: one(shoppingItem, {
+    fields: [shoppingItem.parentId],
+    references: [shoppingItem.id],
+    relationName: 'shopping_item_variants'
+  }),
+  children: many(shoppingItem, { relationName: 'shopping_item_variants' }),
   shoppingPurchases: many(shoppingPurchaseItem)
 }));
 

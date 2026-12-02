@@ -6,6 +6,7 @@ import {
   addShoppingCategory,
   addShoppingItems,
   assignCategoryToShoppingItems,
+  assignParentToShoppingItems,
   countActiveShoppingItems,
   createShoppingItem,
   createShoppingPurchase,
@@ -23,8 +24,10 @@ import {
   findShoppingItemById,
   findShoppingItemMergeCandidates,
   findShoppingItemWithSynonym,
+  findShoppingItemWithVariants,
   findSimilarShoppingItems,
   findTakenSynonym,
+  findVariantsOfShoppingItems,
   getItemAddSuggestions,
   mergeShoppingItems,
   moveCategoryOrderDown,
@@ -91,9 +94,19 @@ const synonymsSchema = z.array(z.string().trim())
 const itemSchema = z.object({
   id: z.union([z.string().nonempty(), z.null()]),
   name: z.string().trim().nonempty(),
-  // Only needed for new items, existing ones are moved in the bulk edit settings.
+  // Only needed for new regular items. Existing ones are moved in the bulk edit settings, variants use the category of
+  // their base item.
   categoryId: z.string().nullish(),
-  synonyms: synonymsSchema
+  synonyms: synonymsSchema,
+  // Makes the item a variant of another item.
+  parentId: z.string().nonempty().nullish().transform((parentId) => parentId ?? null),
+  // Whether a base item can be put on the list itself, or one of its variants has to be picked.
+  selectable: z.boolean().default(true)
+});
+
+const setParentSchema = z.object({
+  parentId: z.string().nonempty().nullable(),
+  itemIds: z.array(z.string().nonempty()).nonempty()
 });
 
 // Same as the unaccent(lower()) comparison in the database, e.g. "Möhre" and "mohre" are the same.
@@ -118,6 +131,31 @@ async function validateItemNames(name: string, synonyms: string[], ownItemIds: s
   const taken = ownName ? { synonym: ownName, item: name } : await findTakenSynonym(ownItemIds, synonyms);
   if (taken) {
     return formError('synonyms', 'settings_items_synonym_taken', taken);
+  }
+
+  return null;
+}
+
+/**
+ * Items are only nested one level deep: the parent has to be a regular or base item, and items with variants can't
+ * become variants themselves. Returns the error to respond with, if the given items can't become variants of the parent.
+ */
+async function validateItemParent(itemIds: string[], parentId: string | null, path: string) {
+  if (!parentId) {
+    return null;
+  }
+
+  // Also rules out parents of other households, since foreign keys ignore row level security.
+  const parent = await findShoppingItemById(parentId);
+  if (!parent || itemIds.includes(parentId)) {
+    return formError(path, 'settings_items_parent_invalid');
+  }
+  if (parent.parentId) {
+    return formError(path, 'settings_items_parent_is_variant', { item: parent.name });
+  }
+
+  if ((await findVariantsOfShoppingItems(itemIds)).length > 0) {
+    return formError(path, 'settings_items_parent_has_variants');
   }
 
   return null;
@@ -240,7 +278,7 @@ const shoppingRouter = new Hono<AppEnv>()
     return c.json({ success: true });
   })
   .get('/item/:id', async (c) => {
-    const item = await findShoppingItemById(c.req.param('id'));
+    const item = await findShoppingItemWithVariants(c.req.param('id'));
     if (!item) {
       return c.json({ error: m.error_item_not_found() }, 404);
     }
@@ -248,25 +286,34 @@ const shoppingRouter = new Hono<AppEnv>()
     return c.json(item);
   })
   .post('/item', zValidator('json', itemSchema), async (c) => {
-    const { id, name, categoryId, synonyms } = c.req.valid('json');
+    const { id, name, categoryId, synonyms, parentId, selectable } = c.req.valid('json');
 
-    const error = await validateItemNames(name, synonyms, id ? [id] : []);
+    const error = await validateItemNames(name, synonyms, id ? [id] : [])
+      ?? await validateItemParent(id ? [id] : [], parentId, 'parentId');
     if (error) {
       return c.json({ success: false, error }, 400);
     }
 
     if (id) {
-      if (!(await findShoppingItemById(id))) {
+      const item = await findShoppingItemById(id);
+      if (!item) {
         return c.json({ error: m.error_item_not_found() }, 404);
       }
 
-      await updateShoppingItem(id, name, synonyms);
+      // Otherwise the list would hold an item that can't be added anymore.
+      if (item.selectable && !selectable && item.active) {
+        return c.json({ success: false, error: formError('selectable', 'settings_items_selectable_active') }, 400);
+      }
+
+      await updateShoppingItem(id, { name, synonyms, parentId, selectable });
     } else {
-      if (!categoryId || !(await findShoppingCategory(categoryId))) {
+      // Variants always go into the category of their base item.
+      const itemCategoryId = parentId ? (await findShoppingItemById(parentId))!.categoryId : categoryId;
+      if (!itemCategoryId || !(await findShoppingCategory(itemCategoryId))) {
         return c.json({ success: false, error: formError('categoryId', 'form_invalid_nonempty') }, 400);
       }
 
-      await createShoppingItem(categoryId, name, synonyms);
+      await createShoppingItem(itemCategoryId, name, synonyms, parentId);
     }
 
     return c.json({ success: true });
@@ -299,7 +346,36 @@ const shoppingRouter = new Hono<AppEnv>()
     }
 
     const otherItemIds = uniqueItemIds.filter((itemId) => itemId !== mainItemId);
+
+    // The merged item keeps the parent of the main item, unless that is merged into it. It can't stay a variant, if it
+    // takes over variants of the other items.
+    const mainItem = (await findShoppingItemById(mainItemId))!;
+    const mergedParentId = mainItem.parentId && !otherItemIds.includes(mainItem.parentId) ? mainItem.parentId : null;
+    if (mergedParentId) {
+      const variants = await findVariantsOfShoppingItems(uniqueItemIds);
+      if (variants.some((variant) => !uniqueItemIds.includes(variant.id))) {
+        return c.json({ success: false, error: formError('form', 'settings_items_merge_nested') }, 400);
+      }
+    }
+
     await mergeShoppingItems(mainItemId, otherItemIds, { name, synonyms: mergedSynonyms, categoryId });
+
+    return c.json({ success: true });
+  })
+  .post('/setItemParent', zValidator('json', setParentSchema), async (c) => {
+    const { parentId, itemIds } = c.req.valid('json');
+    for (const itemId of itemIds) {
+      if (!(await findShoppingItemById(itemId))) {
+        return c.json({ error: m.error_item_not_found() }, 404);
+      }
+    }
+
+    const error = await validateItemParent(itemIds, parentId, 'form');
+    if (error) {
+      return c.json({ success: false, error }, 400);
+    }
+
+    await assignParentToShoppingItems(itemIds, parentId);
 
     return c.json({ success: true });
   })

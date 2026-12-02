@@ -1,11 +1,15 @@
-// Items that couldn't be added yet, because some of them need a category first. They stay on the device until the
-// categorization is finished or cancelled. localStorage works the same in the browser and the Capacitor WebView.
+// Items that couldn't be added yet, because some of them need a category or a variant first. They stay on the device
+// until the categorization is finished or cancelled. localStorage works the same in the browser and the Capacitor
+// WebView.
 
 export type StagedShoppingItem = {
   name: string,
   amount: string,
   categoryId: string | null,
-  needsCategory: boolean
+  needsCategory: boolean,
+  // Set for base items that can't be added themselves. Optional, since older staged lists don't have it.
+  needsVariant?: boolean,
+  variants?: { id: string, name: string }[]
 };
 
 // Scoped per user, since several accounts can share one browser.

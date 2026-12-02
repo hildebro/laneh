@@ -14,6 +14,7 @@ import {
   max,
   min,
   ne,
+  not,
   notExists,
   notInArray,
   or,
@@ -726,8 +727,55 @@ export const findShoppingItemById = async (itemId: string) => {
   return db.query.shoppingItem.findFirst({ where: eq(table.shoppingItem.id, itemId) }).execute();
 };
 
+// The item including its variants, sorted by name.
+export const findShoppingItemWithVariants = async (itemId: string) => {
+  const db = getTx();
+
+  return db.query.shoppingItem.findFirst({
+    with: {
+      children: {
+        orderBy: [asc(table.shoppingItem.name)]
+      }
+    },
+    where: eq(table.shoppingItem.id, itemId)
+  }).execute();
+};
+
+export const findShoppingItemVariants = async (itemId: string): Promise<ShoppingItem[]> => {
+  const db = getTx();
+
+  return db.select()
+    .from(table.shoppingItem)
+    .where(eq(table.shoppingItem.parentId, itemId))
+    .orderBy(asc(table.shoppingItem.name));
+};
+
+// The variants of all given items in one go, e.g. to check which of them are base items.
+export const findVariantsOfShoppingItems = async (itemIds: string[]): Promise<ShoppingItem[]> => {
+  const db = getTx();
+
+  if (itemIds.length === 0) {
+    return [];
+  }
+
+  return db.select()
+    .from(table.shoppingItem)
+    .where(inArray(table.shoppingItem.parentId, itemIds));
+};
+
+// Base items that can't be put on the shopping list themselves, so one of their variants has to be picked. Without
+// variants, the selectable flag has no effect.
+const requiresVariant = sql<boolean>`(NOT ${table.shoppingItem.selectable} AND EXISTS (
+  SELECT 1 FROM ${table.shoppingItem} AS variant WHERE variant.parent_id = ${table.shoppingItem.id}
+))`;
+
 // New items are only defined here, so they don't end up on the shopping list right away.
-export const createShoppingItem = async (categoryId: string, name: string, synonyms: string[]): Promise<void> => {
+export const createShoppingItem = async (
+  categoryId: string,
+  name: string,
+  synonyms: string[],
+  parentId: string | null
+): Promise<void> => {
   const db = getTx();
 
   await db.insert(table.shoppingItem).values({
@@ -735,15 +783,37 @@ export const createShoppingItem = async (categoryId: string, name: string, synon
     categoryId,
     name,
     synonyms,
+    parentId,
     priority: await nextShoppingItemPriority(categoryId),
     active: false
   });
 };
 
-export const updateShoppingItem = async (itemId: string, name: string, synonyms: string[]): Promise<void> => {
+export const updateShoppingItem = async (
+  itemId: string,
+  item: { name: string, synonyms: string[], parentId: string | null, selectable: boolean }
+): Promise<void> => {
   const db = getTx();
 
-  await db.update(table.shoppingItem).set({ name, synonyms }).where(eq(table.shoppingItem.id, itemId)).execute();
+  const { parentId, ...fields } = item;
+  await db.update(table.shoppingItem).set(fields).where(eq(table.shoppingItem.id, itemId)).execute();
+  await assignParentToShoppingItems([itemId], parentId);
+};
+
+// Turns the given items into variants of the parent, which moves them into its category. With null, they become regular
+// items again and stay in their category.
+export const assignParentToShoppingItems = async (itemIds: string[], parentId: string | null): Promise<void> => {
+  const db = getTx();
+
+  if (itemIds.length === 0) {
+    return;
+  }
+
+  const parent = parentId ? await findShoppingItemById(parentId) : undefined;
+  await db.update(table.shoppingItem)
+    .set(parent ? { parentId, categoryId: parent.categoryId } : { parentId })
+    .where(inArray(table.shoppingItem.id, itemIds))
+    .execute();
 };
 
 /**
@@ -863,6 +933,11 @@ export const mergeShoppingItems = async (
       .where(eq(table.stagedShoppingPurchaseItem.itemId, stagedItems[0].itemId));
   }
 
+  // Variants of the other items become variants of the main item.
+  await db.update(table.shoppingItem)
+    .set({ parentId: mainItemId })
+    .where(and(inArray(table.shoppingItem.parentId, otherItemIds), ne(table.shoppingItem.id, mainItemId)));
+
   // Everything else of the other items goes with them, the purchases have been moved already.
   await db.delete(table.shoppingPurchaseItem).where(inArray(table.shoppingPurchaseItem.itemId, otherItemIds));
   await db.delete(table.shoppingItem).where(inArray(table.shoppingItem.id, otherItemIds));
@@ -874,12 +949,17 @@ export const mergeShoppingItems = async (
     name: item.name,
     synonyms: item.synonyms,
     categoryId: item.categoryId,
+    // A variant merged with its own base item takes the base item's place.
+    parentId: mainItem.parentId && otherItemIds.includes(mainItem.parentId) ? null : mainItem.parentId,
     priority: item.categoryId === mainItem.categoryId
       ? mainItem.priority
       : await nextShoppingItemPriority(item.categoryId),
     active: activeItems.length > 0,
     amount: activeItems.map((other) => other.amount).filter((amount) => amount.length > 0).join(', ')
   }).where(eq(table.shoppingItem.id, mainItemId));
+
+  // The chosen category applies to the whole group the merged item belongs to.
+  await assignCategoryToShoppingItems([mainItemId], item.categoryId);
 
   await updateShoppingItemStats([mainItemId]);
 };
@@ -959,14 +1039,27 @@ const nextShoppingItemPriority = async (categoryId: string) => {
   return typeof currentMaxPriority?.value === 'number' ? currentMaxPriority.value + 1 : 0;
 };
 
+// Base items and their variants share a category, so moving any of them moves the whole group.
 export const assignCategoryToShoppingItems = async (itemIds: string[], categoryId: string) => {
   const db = getTx();
+
+  if (itemIds.length === 0) {
+    return;
+  }
+
+  const items = await db.select({ id: table.shoppingItem.id, parentId: table.shoppingItem.parentId })
+    .from(table.shoppingItem)
+    .where(inArray(table.shoppingItem.id, itemIds));
+  const baseItemIds = [...new Set(items.map((item) => item.parentId ?? item.id))];
 
   await db.update(table.shoppingItem)
     .set({
       categoryId: categoryId
     })
-    .where(inArray(table.shoppingItem.id, itemIds)).execute();
+    .where(or(
+      inArray(table.shoppingItem.id, baseItemIds),
+      inArray(table.shoppingItem.parentId, baseItemIds)
+    )).execute();
 };
 
 export const countActiveShoppingItems = async () => {
@@ -1007,7 +1100,9 @@ export const getItemAddSuggestions = async (frequentlyBoughtThreshold: number = 
       // That has been bought at least X amount of times
       gte(table.shoppingItemStats.purchaseCount, frequentlyBoughtThreshold),
       // And isn't on the list already
-      eq(shoppingItem.active, false)
+      eq(shoppingItem.active, false),
+      // And can be put on the list without picking a variant
+      not(requiresVariant)
     ))
     .orderBy(sql`overdue_factor DESC NULLS LAST`);
 };
@@ -1399,25 +1494,28 @@ export type ShoppingItemToAdd = {
 
 /**
  * Adds all items at once, or none of them. Items whose name matches an existing item are reactivated. Every other item
- * needs a valid category. If any category is missing, nothing is written and the items are returned, so the client can
- * collect the categories and try again.
+ * needs a valid category. Base items that aren't selectable need one of their variants picked instead. If any category
+ * or variant is missing, nothing is written and the items are returned, so the client can collect them and try again.
  */
 export const addShoppingItems = async (items: ShoppingItemToAdd[]) => {
   const resolvedItems = [];
   for (const item of items) {
-    const matched = !!(await findShoppingItem(item.name));
+    const matchedItem = await findShoppingItem(item.name);
     // An unknown category (deleted in the meantime) has to be picked again.
-    const category = !matched && item.categoryId ? await findShoppingCategory(item.categoryId) : undefined;
+    const category = !matchedItem && item.categoryId ? await findShoppingCategory(item.categoryId) : undefined;
+    const variants = matchedItem && !matchedItem.selectable ? await findShoppingItemVariants(matchedItem.id) : [];
 
     resolvedItems.push({
       name: item.name,
       amount: item.amount,
       categoryId: category?.id ?? null,
-      needsCategory: !matched && !category
+      needsCategory: !matchedItem && !category,
+      needsVariant: variants.length > 0,
+      variants: variants.map((variant) => ({ id: variant.id, name: variant.name }))
     });
   }
 
-  if (resolvedItems.some(item => item.needsCategory)) {
+  if (resolvedItems.some(item => item.needsCategory || item.needsVariant)) {
     return { committed: false, items: resolvedItems };
   }
 

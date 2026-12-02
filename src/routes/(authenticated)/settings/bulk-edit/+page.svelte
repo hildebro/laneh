@@ -26,6 +26,24 @@
     });
   }
 
+  let parentId = $state('');
+
+  // Variants are only one level deep, so only items that aren't variants themselves can become a parent.
+  let parentCandidates = $derived(data.categories
+    .flatMap(category => category.shoppingItems)
+    .filter(item => !item.parentId && !itemIds.includes(item.id))
+    .toSorted((a, b) => a.name.localeCompare(b.name)));
+
+  async function setParent() {
+    const client = getApiClient();
+    return client.api.shopping.setItemParent.$post({ json: { parentId: parentId || null, itemIds } });
+  }
+
+  async function onSetParentSuccess() {
+    parentId = '';
+    await onSuccess();
+  }
+
   async function deactivateItems() {
     const client = getApiClient();
     return client.api.shopping.deactivateItems.$post({ json: { itemIds } });
@@ -92,6 +110,30 @@
           {/each}
         </div>
       </ApiFormGroup>
+    </ApiForm>
+    <hr />
+    <ApiForm
+      submitAction={setParent}
+      onSuccess={onSetParentSuccess}
+      submitButtonText={parentId ? m.settings_items_set_parent_submit() : m.settings_items_make_regular()}
+    >
+      <ApiFormItem
+        label={m.settings_items_set_parent()}
+        name="parentId"
+        type="select"
+        bind:value={parentId}
+      >
+        <option value="">{ m.settings_items_make_regular() }</option>
+        {#each parentCandidates as candidate (candidate.id)}
+          <option value={candidate.id}>{candidate.name}</option>
+        {/each}
+      </ApiFormItem>
+      <ApiFormItem
+        label=""
+        name="itemIds"
+        value={itemIds}
+        type="hidden"
+      />
     </ApiForm>
     <hr />
     <h2>{ m.settings_items_other_actions() }</h2>

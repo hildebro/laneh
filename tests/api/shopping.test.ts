@@ -7,7 +7,16 @@ beforeEach(backend.reset);
 afterAll(backend.close);
 
 type Item = { id: string; name: string; amount: string; active: boolean; categoryId: string };
-type AddResult = { committed: boolean; items: { name: string; categoryId: string | null; needsCategory: boolean }[] };
+type AddResult = {
+  committed: boolean;
+  items: {
+    name: string;
+    categoryId: string | null;
+    needsCategory: boolean;
+    needsVariant: boolean;
+    variants: { id: string; name: string }[];
+  }[];
+};
 
 async function addCategory(token: string, name: string) {
   await call('/shopping/category', { method: 'POST', token, body: { id: null, name } });
@@ -33,8 +42,8 @@ describe('adding items', () => {
 
     expect(result.committed).toBe(false);
     expect(result.items).toEqual([
-      { name: 'milk', amount: '1l', categoryId: null, needsCategory: false },
-      { name: 'Bread', amount: '', categoryId: null, needsCategory: true }
+      { name: 'milk', amount: '1l', categoryId: null, needsCategory: false, needsVariant: false, variants: [] },
+      { name: 'Bread', amount: '', categoryId: null, needsCategory: true, needsVariant: false, variants: [] }
     ]);
     const items = await call<Item[]>('/shopping/items', { token });
     expect(items.map((item) => [item.name, item.active])).toEqual([['Milk', false]]);
@@ -457,5 +466,300 @@ describe('ordering categories', () => {
     await move(token, 'moveCategoryToStart', b.id);
     await move(token, 'moveCategoryToStart', b.id);
     expect((await order(token))[0]).toBe('B');
+  });
+});
+
+describe('variants', () => {
+  type VariantItem = Item & { parentId: string | null; selectable: boolean };
+  type ItemWithVariants = VariantItem & { children: VariantItem[] };
+
+  type SaveBody = {
+    id: string | null;
+    name: string;
+    categoryId?: string;
+    synonyms: string[];
+    parentId?: string | null;
+    selectable?: boolean;
+  };
+  const saveItem = (token: string, body: SaveBody) => request('/shopping/item', { method: 'POST', token, body });
+  const setParent = (token: string, itemIds: string[], parentId: string | null) =>
+    request('/shopping/setItemParent', { method: 'POST', token, body: { itemIds, parentId } });
+
+  // A base item with variants, e.g. trash bags, and an unrelated item.
+  async function setUpVariants(selectable: boolean) {
+    const token = await initiate();
+    const household = await addCategory(token, 'Household');
+    await addItems(token, ['Trash bag', 'Plastic bag', 'Bio bag', 'Soap']
+      .map((name) => ({ name, amount: '', categoryId: household.id })));
+    let items = await call<VariantItem[]>('/shopping/items', { token });
+    await call('/shopping/deactivateItems', { method: 'POST', token, body: { itemIds: items.map((item) => item.id) } });
+    const item = (name: string) => items.find((other) => other.name === name)!;
+
+    await setParent(token, [item('Plastic bag').id, item('Bio bag').id], item('Trash bag').id);
+    await saveItem(token, { id: item('Trash bag').id, name: 'Trash bag', synonyms: [], selectable });
+    items = await call<VariantItem[]>('/shopping/items', { token });
+
+    return { token, household, item };
+  }
+
+  it('lists the variants of a base item', async () => {
+    const { token, item } = await setUpVariants(true);
+
+    const base = await call<ItemWithVariants>(`/shopping/item/${item('Trash bag').id}`, { token });
+
+    expect(base.children.map((variant) => variant.name)).toEqual(['Bio bag', 'Plastic bag']);
+    expect(item('Plastic bag').parentId).toBe(item('Trash bag').id);
+  });
+
+  it('asks for a variant of base items that are not selectable', async () => {
+    const { token, item } = await setUpVariants(false);
+
+    const result = await addItems(token, [{ name: 'trash bag', amount: '2' }, { name: 'Soap', amount: '' }]);
+
+    expect(result.committed).toBe(false);
+    expect(result.items[0].needsVariant).toBe(true);
+    expect(result.items[0].variants.map((variant) => variant.name)).toEqual(['Bio bag', 'Plastic bag']);
+    expect(result.items[1].needsVariant).toBe(false);
+    expect((await call<Item[]>('/shopping/items', { token })).filter((other) => other.active)).toEqual([]);
+
+    // Picking a variant adds everything.
+    const picked = await addItems(token, [{ name: 'Bio bag', amount: '2' }, { name: 'Soap', amount: '' }]);
+
+    expect(picked.committed).toBe(true);
+    const active = (await call<Item[]>('/shopping/items', { token })).filter((other) => other.active);
+    expect(active.map((other) => other.id).sort()).toEqual([item('Bio bag').id, item('Soap').id].sort());
+  });
+
+  it('adds selectable base items directly', async () => {
+    const { token } = await setUpVariants(true);
+
+    const result = await addItems(token, [{ name: 'Trash bag', amount: '' }]);
+
+    expect(result.committed).toBe(true);
+    expect(result.items[0].needsVariant).toBe(false);
+  });
+
+  it('only makes base items unselectable while they are not on the list', async () => {
+    const { token, item } = await setUpVariants(true);
+    await addItems(token, [{ name: 'Trash bag', amount: '' }]);
+
+    const body = { id: item('Trash bag').id, name: 'Trash bag', synonyms: [] };
+    expect((await saveItem(token, { ...body, selectable: false })).status).toBe(400);
+
+    await call('/shopping/deactivateItems', { method: 'POST', token, body: { itemIds: [item('Trash bag').id] } });
+    expect((await saveItem(token, { ...body, selectable: false })).status).toBe(200);
+  });
+
+  it('creates variants with a base item', async () => {
+    const { token, household, item } = await setUpVariants(true);
+
+    const response = await saveItem(token, {
+      id: null, name: 'Misc bag', categoryId: household.id, synonyms: [], parentId: item('Trash bag').id
+    });
+
+    expect(response.status).toBe(200);
+    const base = await call<ItemWithVariants>(`/shopping/item/${item('Trash bag').id}`, { token });
+    expect(base.children.map((variant) => variant.name)).toEqual(['Bio bag', 'Misc bag', 'Plastic bag']);
+  });
+
+  it('only nests one level deep', async () => {
+    const { token, item } = await setUpVariants(true);
+
+    // A variant can't have variants.
+    expect((await setParent(token, [item('Soap').id], item('Bio bag').id)).status).toBe(400);
+    // A base item can't become a variant.
+    expect((await setParent(token, [item('Trash bag').id], item('Soap').id)).status).toBe(400);
+    // An item can't be its own variant.
+    expect((await setParent(token, [item('Soap').id], item('Soap').id)).status).toBe(400);
+    expect((await saveItem(token, {
+      id: item('Soap').id, name: 'Soap', synonyms: [], parentId: item('Plastic bag').id
+    })).status).toBe(400);
+  });
+
+  it('turns variants back into regular items', async () => {
+    const { token, item } = await setUpVariants(true);
+
+    expect((await setParent(token, [item('Bio bag').id], null)).status).toBe(200);
+
+    const base = await call<ItemWithVariants>(`/shopping/item/${item('Trash bag').id}`, { token });
+    expect(base.children.map((variant) => variant.name)).toEqual(['Plastic bag']);
+  });
+
+  it('keeps the variants of deleted base items as regular items', async () => {
+    const { token, item } = await setUpVariants(false);
+
+    await call('/shopping/deleteItems', { method: 'POST', token, body: { itemIds: [item('Trash bag').id] } });
+
+    const items = await call<VariantItem[]>('/shopping/items', { token });
+    expect(items.map((other) => [other.name, other.parentId]).sort()).toEqual([
+      ['Bio bag', null], ['Plastic bag', null], ['Soap', null]
+    ]);
+  });
+
+  it('rejects parents of other households', async () => {
+    const { token, item } = await setUpVariants(true);
+    const dave = await addHousehold(token, 'Other', 'dave');
+    const daveCategory = await addCategory(dave.token, 'Household');
+    await addItems(dave.token, [{ name: 'Sponge', amount: '', categoryId: daveCategory.id }]);
+    const sponge = (await call<Item[]>('/shopping/items', { token: dave.token }))[0];
+
+    expect((await setParent(dave.token, [sponge.id], item('Trash bag').id)).status).toBe(400);
+  });
+
+  it('moves variants to the main item when merging', async () => {
+    const { token, household, item } = await setUpVariants(true);
+
+    const response = await request('/shopping/mergeItems', {
+      method: 'POST',
+      token,
+      body: {
+        itemIds: [item('Soap').id, item('Trash bag').id],
+        mainItemId: item('Soap').id,
+        name: 'Bin bag',
+        synonyms: [],
+        categoryId: household.id
+      }
+    });
+
+    expect(response.status).toBe(200);
+    const base = await call<ItemWithVariants>(`/shopping/item/${item('Soap').id}`, { token });
+    expect(base.children.map((variant) => variant.name)).toEqual(['Bio bag', 'Plastic bag']);
+  });
+
+  it('lets a variant take its base item\'s place when merging them', async () => {
+    const { token, household, item } = await setUpVariants(true);
+
+    const response = await request('/shopping/mergeItems', {
+      method: 'POST',
+      token,
+      body: {
+        itemIds: [item('Bio bag').id, item('Trash bag').id],
+        mainItemId: item('Bio bag').id,
+        name: 'Bag',
+        synonyms: [],
+        categoryId: household.id
+      }
+    });
+
+    expect(response.status).toBe(200);
+    const merged = await call<ItemWithVariants>(`/shopping/item/${item('Bio bag').id}`, { token });
+    expect([merged.parentId, merged.children.map((variant) => variant.name)]).toEqual([null, ['Plastic bag']]);
+  });
+
+  it('rejects merges that would nest variants', async () => {
+    const { token, household, item } = await setUpVariants(true);
+    await saveItem(token, {
+      id: null, name: 'Liquid soap', categoryId: household.id, synonyms: [], parentId: item('Soap').id
+    });
+
+    // The merged item stays a variant of "Trash bag", so it can't take over "Liquid soap".
+    const response = await request('/shopping/mergeItems', {
+      method: 'POST',
+      token,
+      body: {
+        itemIds: [item('Plastic bag').id, item('Soap').id],
+        mainItemId: item('Plastic bag').id,
+        name: 'Plastic bag',
+        synonyms: [],
+        categoryId: household.id
+      }
+    });
+
+    expect(response.status).toBe(400);
+  });
+
+  it('puts variants into the category of their base item', async () => {
+    const { token, household, item } = await setUpVariants(true);
+    const bathroom = await addCategory(token, 'Bathroom');
+    await addItems(token, [{ name: 'Toilet paper', amount: '', categoryId: bathroom.id }]);
+    const categoryOf = async (name: string) =>
+      (await call<VariantItem[]>('/shopping/items', { token })).find((other) => other.name === name)!.categoryId;
+
+    // A new variant ignores the given category.
+    await saveItem(token, {
+      id: null, name: 'Misc bag', categoryId: bathroom.id, synonyms: [], parentId: item('Trash bag').id
+    });
+    expect(await categoryOf('Misc bag')).toBe(household.id);
+
+    // An existing item moves into the base item's category, both on its own and in bulk.
+    const toiletPaper = (await call<VariantItem[]>('/shopping/items', { token }))
+      .find((other) => other.name === 'Toilet paper')!;
+    await saveItem(token, { id: toiletPaper.id, name: 'Toilet paper', synonyms: [], parentId: item('Trash bag').id });
+    expect(await categoryOf('Toilet paper')).toBe(household.id);
+
+    await setParent(token, [toiletPaper.id], null);
+    await call('/shopping/setItemCategory', {
+      method: 'POST',
+      token,
+      body: { itemIds: [toiletPaper.id], categoryId: bathroom.id }
+    });
+    await setParent(token, [toiletPaper.id], item('Soap').id);
+    expect(await categoryOf('Toilet paper')).toBe(household.id);
+
+    // Turning it back into a regular item keeps the category.
+    await setParent(token, [toiletPaper.id], null);
+    expect(await categoryOf('Toilet paper')).toBe(household.id);
+  });
+
+  it('moves base items and their variants together', async () => {
+    const { token, household, item } = await setUpVariants(true);
+    const garden = await addCategory(token, 'Garden');
+    const moveTo = (itemId: string, categoryId: string) =>
+      call('/shopping/setItemCategory', { method: 'POST', token, body: { itemIds: [itemId], categoryId } });
+    const categories = async () => Object.fromEntries((await call<VariantItem[]>('/shopping/items', { token }))
+      .map((other) => [other.name, other.categoryId]));
+
+    // Moving a variant moves its base item and the other variants.
+    await moveTo(item('Bio bag').id, garden.id);
+    expect(await categories()).toEqual({
+      'Trash bag': garden.id, 'Plastic bag': garden.id, 'Bio bag': garden.id, 'Soap': household.id
+    });
+
+    // Moving the base item moves its variants.
+    await moveTo(item('Trash bag').id, household.id);
+    expect(await categories()).toEqual({
+      'Trash bag': household.id, 'Plastic bag': household.id, 'Bio bag': household.id, 'Soap': household.id
+    });
+  });
+
+  it('applies the category of a merge to the whole group', async () => {
+    const { token, item } = await setUpVariants(true);
+    const garden = await addCategory(token, 'Garden');
+
+    const response = await request('/shopping/mergeItems', {
+      method: 'POST',
+      token,
+      body: {
+        itemIds: [item('Plastic bag').id, item('Soap').id],
+        mainItemId: item('Plastic bag').id,
+        name: 'Plastic bag',
+        synonyms: ['Soap'],
+        categoryId: garden.id
+      }
+    });
+
+    expect(response.status).toBe(200);
+    const items = await call<VariantItem[]>('/shopping/items', { token });
+    expect(items.map((other) => [other.name, other.categoryId]).sort()).toEqual([
+      ['Bio bag', garden.id], ['Plastic bag', garden.id], ['Trash bag', garden.id]
+    ]);
+  });
+
+  it('does not suggest base items that are not selectable', async () => {
+    const { token, item } = await setUpVariants(true);
+    const trashBag = item('Trash bag').id;
+    for (let index = 0; index < 8; index++) {
+      await addItems(token, [{ name: 'Trash bag', amount: '' }]);
+      await call('/shopping/stagePurchaseItem', { method: 'POST', token, body: { itemId: trashBag } });
+      await call('/shopping/commitPurchase', { method: 'POST', token });
+    }
+    const suggestedIds = async () =>
+      (await call<{ id: string }[]>('/shopping/itemSuggestions', { token })).map((suggestion) => suggestion.id);
+
+    expect(await suggestedIds()).toContain(trashBag);
+
+    await saveItem(token, { id: trashBag, name: 'Trash bag', synonyms: [], selectable: false });
+
+    expect(await suggestedIds()).not.toContain(trashBag);
   });
 });
