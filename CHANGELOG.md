@@ -1,3 +1,9 @@
+## [4.6.1](https://github.com/hildebro/laneh/compare/v4.6.0...v4.6.1) (2026-12-28)
+
+### Bug Fixes
+
+* local mode failing on android ([afd110c](https://github.com/hildebro/laneh/commit/afd110c0cea393cdf8e9ae25bb166ccd41470d2d))
+
 # [4.6.0](https://github.com/hildebro/laneh/compare/v4.5.0...v4.6.0) (2026-12-02)
 
 ### Bug Fixes
