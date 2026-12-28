@@ -46,6 +46,8 @@ export default defineConfig({
   optimizeDeps: {
     exclude: ['@electric-sql/pglite']
   },
+  // The PGlite extension bundles are inlined in the mobile app, see $lib/local/extensions.
+  assetsInclude: ['**/*.tar.gz'],
   build: {
     // The mobile build bundles the local backend (PGlite + drizzle) into one lazy chunk. It's loaded from the app
     // package, not over the network, so its size doesn't matter.
